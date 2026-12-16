@@ -1,0 +1,217 @@
+name: Build H3399PC Ubuntu 26.04 firmware
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    env:
+      ORIG_FW_URL: https://files.kos.org.cn/rockchip/H3399PC/RK3399_ubuntu_20230216.7z
+      UBUNTU_BASE_URL: https://cdimage.ubuntu.com/ubuntu-base/releases/26.04/release/ubuntu-base-26.04.1-base-arm64.tar.gz
+      UBUNTU_BASE_SHA256: 5a1906794ced63a71a8119c3f211ef5f0bbe0a243001b4bbd41fdf80c5b219fd
+      KERNEL_TARBALL: https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.12.tar.xz
+      ROCKSHA: 06049f3eb612de5d1a3866bffe4b1d8d7dabaef4fd38b07decd79380f5af5a36
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Select working directory
+        run: |
+          # GitHub-hosted runners have a large temp disk under /mnt (root fs is small)
+          if sudo mkdir -p /mnt/ciwork 2>/dev/null && sudo chown "$USER":"$USER" /mnt/ciwork 2>/dev/null; then
+            WORK=/mnt/ciwork
+          else
+            WORK="$RUNNER_TEMP/ciwork"
+            mkdir -p "$WORK"
+          fi
+          echo "WORK=$WORK" >> "$GITHUB_ENV"
+          df -h "$WORK" /
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu \
+            bc bison flex libssl-dev libelf-dev libncurses-dev \
+            cpio kmod zstd xz-utils p7zip-full \
+            qemu-user-static binfmt-support e2fsprogs device-tree-compiler \
+            file rsync
+
+      - name: Fetch Rockchip packing tools
+        run: |
+          cd "$WORK"
+          curl -fsSL --retry 5 -o rockdev-tools.zip \
+            "https://github.com/ArmSoM/rockchip-tools/raw/main/downloads/firmware-pack-tools/rockdev-linux-directory-snapshot.zip"
+          echo "$ROCKSHA  rockdev-tools.zip" | sha256sum -c -
+          7z x -y -orockdev-tools rockdev-tools.zip >/dev/null
+          AFPT=$(find "$WORK/rockdev-tools" -name afptool -type f | head -1)
+          RKIM=$(find "$WORK/rockdev-tools" -name rkImageMaker -type f | head -1)
+          install -m755 "$AFPT" "$WORK/afptool"
+          install -m755 "$RKIM" "$WORK/rkImageMaker"
+          curl -fsSL --retry 5 -o "$WORK/resource_tool" \
+            "https://raw.githubusercontent.com/rockchip-linux/rkbin/master/tools/resource_tool"
+          chmod +x "$WORK/resource_tool"
+          "$WORK/afptool" 2>&1 | head -2 || true
+
+      - name: Extract board files from original Ubuntu firmware
+        run: |
+          cd "$WORK"
+          curl -L --retry 10 --retry-all-errors --retry-delay 5 -C - -o orig_ubuntu.7z "$ORIG_FW_URL"
+          ls -l orig_ubuntu.7z
+          7z x -y -oorig_ubuntu orig_ubuntu.7z >/dev/null
+          ORIG_IMG=$(find orig_ubuntu -name '*.img' | head -1)
+          echo "ORIG_IMG=$ORIG_IMG ($(stat -c %s "$ORIG_IMG") bytes)"
+          mkdir -p orig_rki orig_fw resorig/out
+          ./rkImageMaker -unpack "$ORIG_IMG" orig_rki
+          ls -l orig_rki
+          ./afptool -unpack orig_rki/firmware.img orig_fw
+          ls -l orig_fw
+          # afptool puts images either in orig_fw/ or orig_fw/Image/ depending on version
+          IMGDIR=orig_fw/Image
+          [ -d "$IMGDIR" ] || IMGDIR=orig_fw
+          echo "IMGDIR=$IMGDIR"
+          mkdir -p board
+          cp "$IMGDIR/MiniLoaderAll.bin" "$IMGDIR/parameter.txt" "$IMGDIR/trust.img" "$IMGDIR/uboot.img" board/
+          cp "$IMGDIR/boot.img" board/boot_orig.img
+          ls -l board
+          python3 "$GITHUB_WORKSPACE/scripts/split_bootimg.py" board/boot_orig.img --outdir "$WORK"
+          mv second.img resource_orig.img
+          (cd resorig && ../resource_tool --unpack --image=../resource_orig.img >/dev/null)
+          ls -l resorig/out
+          # drop the multi-GB intermediates before the kernel build
+          rm -rf orig_ubuntu orig_ubuntu.7z orig_rki orig_fw "$ORIG_IMG" board/boot_orig.img resource_orig.img kernel.img
+          df -h "$WORK"
+
+      - name: Download Ubuntu Base 26.04.1 arm64
+        run: |
+          cd "$WORK"
+          curl -L --retry 5 --retry-all-errors -o ubuntu-base-26.04.1-base-arm64.tar.gz "$UBUNTU_BASE_URL"
+          echo "$UBUNTU_BASE_SHA256  ubuntu-base-26.04.1-base-arm64.tar.gz" | sha256sum -c -
+          ls -l ubuntu-base-26.04.1-base-arm64.tar.gz
+
+      - name: Download Linux 6.12 source
+        run: |
+          cd "$WORK"
+          curl -L --retry 5 --retry-all-errors -o linux-6.12.tar.xz "$KERNEL_TARBALL"
+          tar -xJf linux-6.12.tar.xz
+          rm -f linux-6.12.tar.xz
+          echo "LINUX_DIR=$WORK/linux-6.12" >> "$GITHUB_ENV"
+          ls -d linux-6.12
+
+      - name: Configure and build arm64 kernel (RK3399)
+        run: |
+          cd "$LINUX_DIR"
+          make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- defconfig
+          make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- olddefconfig
+          make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- -j"$(nproc)" Image modules
+          make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- rockchip/rk3399-firefly.dtb
+          ls -l arch/arm64/boot/Image arch/arm64/boot/dts/rockchip/rk3399-firefly.dtb
+          cat include/config/kernel.release
+
+      - name: Build Ubuntu 26.04 rootfs
+        run: |
+          chmod +x scripts/build-rootfs.sh scripts/rootfs-setup.sh
+          sudo env ROOTFS="$WORK/rootfs" BASE_TARBALL="$WORK/ubuntu-base-26.04.1-base-arm64.tar.gz" \
+            LINUX_DIR="$LINUX_DIR" PATH="$PATH" bash "$GITHUB_WORKSPACE/scripts/build-rootfs.sh"
+
+      - name: Build boot.img and resource.img
+        run: |
+          cd "$WORK"
+          cp linux-6.12/arch/arm64/boot/dts/rockchip/rk3399-firefly.dtb rk-kernel.dtb
+          cp resorig/out/logo.bmp resorig/out/logo_kernel.bmp .
+          fdtput -t s rk-kernel.dtb /chosen bootargs \
+            "console=tty0 console=ttyS2,1500000n8 earlycon=uart8250,mmio32,0xff1a0000 rw root=PARTUUID=614e0000-0000-4b53-8000-1d28000054a9 rootfstype=ext4 rootwait"
+          fdtget -t s rk-kernel.dtb /chosen bootargs
+          ./resource_tool --pack --image=resource_new.img rk-kernel.dtb logo.bmp logo_kernel.bmp
+          python3 "$GITHUB_WORKSPACE/scripts/mkbootimg.py" --kernel linux-6.12/arch/arm64/boot/Image \
+            --second resource_new.img --out boot_new.img
+          ls -l boot_new.img resource_new.img linux-6.12/arch/arm64/boot/Image
+          rm -rf "$LINUX_DIR" ubuntu-base-26.04.1-base-arm64.tar.gz resorig rk-kernel.dtb logo.bmp logo_kernel.bmp
+          df -h "$WORK"
+
+      - name: Create rootfs.img and update.img
+        run: |
+          cd "$WORK"
+          USED=$(sudo du -sm rootfs | cut -f1)
+          SIZE=$(( (USED + USED/4 + 300 + 63)/64*64 ))
+          echo "rootfs used=${USED}M, ext4 image=${SIZE}M"
+          truncate -s "${SIZE}M" rootfs.img
+          sudo mke2fs -q -t ext4 -F -L linuxroot -d rootfs rootfs.img
+          sudo chown "$USER":"$USER" rootfs.img
+          rm -rf rootfs
+
+          rm -rf pkg
+          mkdir -p pkg/Image
+          cp board/MiniLoaderAll.bin board/trust.img board/uboot.img pkg/Image/
+          cp boot_new.img pkg/Image/boot.img
+          cp rootfs.img pkg/Image/rootfs.img
+          sed 's/0x00010000@0x0000a000(boot)/0x00020000@0x0000a000(boot)/' board/parameter.txt > pkg/Image/parameter.txt
+          grep -q '0x00020000@0x0000a000(boot)' pkg/Image/parameter.txt
+          cat > pkg/package-file <<'PKG'
+          package-file	package-file
+          bootloader	Image/MiniLoaderAll.bin
+          parameter	Image/parameter.txt
+          trust	Image/trust.img
+          uboot	Image/uboot.img
+          boot	Image/boot.img
+          rootfs:grow	Image/rootfs.img
+          PKG
+          (cd pkg && "$WORK/afptool" -pack ./ "$WORK/update_raw.img")
+          "$WORK/rkImageMaker" -RK3399 pkg/Image/MiniLoaderAll.bin update_raw.img \
+            H3399PC_Ubuntu2604_arm64_update.img -os_type:androidos
+          ls -l H3399PC_Ubuntu2604_arm64_update.img
+          rm -rf pkg rootfs.img update_raw.img
+
+      - name: Verify update image
+        run: |
+          cd "$WORK"
+          rm -rf verify && mkdir -p verify verify/fw
+          ./rkImageMaker -unpack H3399PC_Ubuntu2604_arm64_update.img verify
+          ./afptool -unpack verify/firmware.img verify/fw
+          ls -l verify/fw verify/fw/Image 2>/dev/null || ls -lR verify/fw | head -40
+          sha256sum H3399PC_Ubuntu2604_arm64_update.img
+
+      - name: Compress artifact
+        run: |
+          cd "$WORK"
+          zstd -T0 -3 -q -f -o H3399PC_Ubuntu2604_arm64_update.img.zst H3399PC_Ubuntu2604_arm64_update.img
+          sha256sum H3399PC_Ubuntu2604_arm64_update.img H3399PC_Ubuntu2604_arm64_update.img.zst > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          ls -lh H3399PC_Ubuntu2604_arm64_update.img*.zst
+          SZ=$(stat -c %s H3399PC_Ubuntu2604_arm64_update.img.zst)
+          if [ "$SZ" -gt 1900000000 ]; then
+            split -b 1800M -d -a 2 H3399PC_Ubuntu2604_arm64_update.img.zst H3399PC_Ubuntu2604_arm64_update.img.zst.part
+          fi
+          ls -lh H3399PC_Ubuntu2604_arm64_update.img.zst* SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd "$WORK"
+          TAG="v26.04.1-build${{ github.run_number }}"
+          cat > release-notes.md <<EOF
+          # H3399PC (RK3399) Ubuntu 26.04.1 LTS firmware
+
+          - Base rootfs: Ubuntu Base 26.04.1 (resolute) arm64
+          - Kernel: mainline Linux 6.12 LTS (rk3399-firefly DTB, grown from the stock vendor device tree)
+          - Bootloader / partition table: taken unchanged from the vendor RK3399 Ubuntu 20230216 image
+          - Default accounts: root/root, ubuntu/ubuntu (change after first login)
+
+          Flash with Rockchip AndroidTool / RKDevTool via USB (Loader mode).
+
+          Commit: ${{ github.sha }}
+          EOF
+          gh release create "$TAG" \
+            --repo "${{ github.repository }}" \
+            --title "H3399PC Ubuntu 26.04.1 LTS ($TAG)" \
+            --notes-file release-notes.md \
+            H3399PC_Ubuntu2604_arm64_update.img.zst* SHA256SUMS.txt
+          echo "RELEASE_TAG=$TAG" >> "$GITHUB_ENV"
