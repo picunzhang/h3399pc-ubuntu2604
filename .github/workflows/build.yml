@@ -40,8 +40,8 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             build-essential gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu \
             bc bison flex libssl-dev libelf-dev libncurses-dev \
-            cpio kmod zstd xz-utils p7zip-full \
-            qemu-user-static binfmt-support e2fsprogs device-tree-compiler \
+            cpio kmod zstd xz-utils 7zip \
+            qemu-user qemu-user-binfmt binfmt-support e2fsprogs device-tree-compiler \
             file rsync
 
       - name: Fetch Rockchip packing tools
