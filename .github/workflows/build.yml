@@ -12,7 +12,7 @@ env:
   WORK: /mnt/ciwork
   ORIG_FW_URL: https://files.kos.org.cn/rockchip/H3399PC/RK3399_ubuntu_20230216.7z
   KERNEL_TARBALL: https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.12.tar.xz
-  ROCKSHA: 06049f3eb612de5d1a3866bffeb1d8d7dabaef4fd38b07decd79380f5af5a36
+  ROCKSHA: 06049f3eb612de5d1a3866bffe4b1d8d7dabaef4fd38b07decd79380f5af5a36
   KERNEL_RELEASE: "6.12.0"
 
 jobs:
@@ -57,7 +57,6 @@ jobs:
           [ "$ok" = 1 ] || { echo "ERROR: failed to download Rockchip packing tools"; exit 1; }
           rm -rf rockdev-tools
           7z x -y -orockdev-tools rockdev-tools.zip >/dev/null
-          find rockdev-tools -maxdepth 4 -type f | head -40
           AFPT=$(find "$WORK/rockdev-tools" -name afptool -type f | head -1)
           RKIM=$(find "$WORK/rockdev-tools" -name rkImageMaker -type f | head -1)
           [ -n "$AFPT" ] && [ -n "$RKIM" ]
