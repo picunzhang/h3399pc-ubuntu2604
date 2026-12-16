@@ -72,7 +72,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: /mnt/ciwork/kcache
-          key: h3399pc-kernel-v4-drv
+          key: h3399pc-kernel-v5-drv
 
       - name: Extract board files, logos and BT firmware from original firmware
         if: steps.cache.outputs.cache-hit != 'true'
@@ -127,7 +127,10 @@ jobs:
           # H3399PC board DTS (derived from mainline rk3399-firefly.dts) + LT8912B fixed-mode patch
           patch -p1 -l --forward < "$GITHUB_WORKSPACE/patches/lt8912b-fixed-mode.patch"
           cp arch/arm64/boot/dts/rockchip/rk3399-firefly.dts arch/arm64/boot/dts/rockchip/rk3399-h3399pc.dts
-          patch -p1 -l --forward < "$GITHUB_WORKSPACE/patches/board-h3399pc-dts.patch"
+          # Explicit target: with both files present GNU patch heuristically patches the
+          # original rk3399-firefly.dts instead of the new rk3399-h3399pc.dts.
+          patch -p1 -l --forward arch/arm64/boot/dts/rockchip/rk3399-h3399pc.dts < "$GITHUB_WORKSPACE/patches/board-h3399pc-dts.patch"
+          grep -q 'model = "H3399PC (Firefly-RK3399) Board"' arch/arm64/boot/dts/rockchip/rk3399-h3399pc.dts
           echo 'dtb-$(CONFIG_ARCH_ROCKCHIP) += rk3399-h3399pc.dtb' >> arch/arm64/boot/dts/rockchip/Makefile
           make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- defconfig
           scripts/config --module RTW88 --module RTW88_8821CU --module RTL8XXXU \
@@ -137,6 +140,7 @@ jobs:
           make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- -j"$(nproc)" Image modules
           make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- -j"$(nproc)" rockchip/rk3399-h3399pc.dtb
           ls -l arch/arm64/boot/Image arch/arm64/boot/dts/rockchip/rk3399-h3399pc.dtb
+          strings -a arch/arm64/boot/dts/rockchip/rk3399-h3399pc.dtb | grep -q "H3399PC"
           cat include/config/kernel.release
 
       - name: Install modules, pack boot.img and stage kernel cache
@@ -177,7 +181,7 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: /mnt/ciwork/kcache
-          key: h3399pc-kernel-v4-drv
+          key: h3399pc-kernel-v5-drv
 
       - name: Upload kernel outputs
         uses: actions/upload-artifact@v4
@@ -316,6 +320,11 @@ jobs:
           ls -l "$IMGDIR"
           RFS="$IMGDIR/rootfs.img"
           ls -l "$RFS"
+          # 0. Board DTB really embedded in boot.img (model + ported nodes)
+          strings -a "$IMGDIR/boot.img" | grep -q "H3399PC" || { echo "ERROR: H3399PC board DTB missing from boot.img"; exit 1; }
+          strings -a "$IMGDIR/boot.img" | grep -q "everest,es8316" || { echo "ERROR: es8316 node missing from board DTB"; exit 1; }
+          strings -a "$IMGDIR/boot.img" | grep -q "lontium,lt8912b" || { echo "ERROR: lt8912b node missing from board DTB"; exit 1; }
+          echo "Board DTB OK: $(strings -a "$IMGDIR/boot.img" | grep -m1 "H3399PC")"
           # 1. OS version
           debugfs -R "cat /usr/lib/os-release" "$RFS" 2>/dev/null > os-release.txt
           grep "VERSION_ID\|PRETTY_NAME" os-release.txt
