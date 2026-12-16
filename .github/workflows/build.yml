@@ -12,7 +12,7 @@ env:
   WORK: /mnt/ciwork
   ORIG_FW_URL: https://files.kos.org.cn/rockchip/H3399PC/RK3399_ubuntu_20230216.7z
   KERNEL_TARBALL: https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.12.tar.xz
-  ROCKSHA: 06049f3eb612de5d1a3866bffe4b1d8d7dabaef4fd38b07decd79380f5af5a36
+  ROCKSHA: 06049f3eb612de5d1a3866bffeb1d8d7dabaef4fd38b07decd79380f5af5a36
   KERNEL_RELEASE: "6.12.0"
 
 jobs:
@@ -106,6 +106,10 @@ jobs:
           tar -xJf linux-6.12.tar.xz
           rm -f linux-6.12.tar.xz
           cd linux-6.12
+          # Ensure patch files end with a newline (the connector strips trailing newlines)
+          for p in "$GITHUB_WORKSPACE"/patches/*.patch; do
+            [ -z "$(tail -c 1 "$p")" ] || printf '\n' >> "$p"
+          done
           # H3399PC board DTS (derived from mainline rk3399-firefly.dts) + LT8912B fixed-mode patch
           patch -p1 -l --forward < "$GITHUB_WORKSPACE/patches/lt8912b-fixed-mode.patch"
           cp arch/arm64/boot/dts/rockchip/rk3399-firefly.dts arch/arm64/boot/dts/rockchip/rk3399-h3399pc.dts
