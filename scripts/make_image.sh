@@ -5,6 +5,8 @@
 set -Eeo pipefail
 cd "$WORK"
 
+: "${OUT_NAME:=H3399PC_Ubuntu2604_arm64_update.img}"
+
 fail() { echo "::error::$*"; exit 1; }
 
 dump_log() {
@@ -56,13 +58,13 @@ fi
 [ -s update_raw.img ] || fail "update_raw.img missing or empty"
 echo "[*] update_raw.img: $(stat -c %s update_raw.img) bytes"
 
-echo "[*] rkImageMaker ..."
+echo "[*] rkImageMaker -> $OUT_NAME ..."
 if ! "$WORK/rkImageMaker" -RK3399 pkg/Image/MiniLoaderAll.bin update_raw.img \
-      H3399PC_Ubuntu2604_arm64_update.img -os_type:androidos > rkImageMaker.log 2>&1; then
+      "$OUT_NAME" -os_type:androidos > rkImageMaker.log 2>&1; then
   dump_log rkImageMaker.log "rkImageMaker"
   fail "rkImageMaker pack failed"
 fi
-[ -s H3399PC_Ubuntu2604_arm64_update.img ] || fail "final update.img missing"
-ls -l H3399PC_Ubuntu2604_arm64_update.img
+[ -s "$OUT_NAME" ] || fail "final update.img missing"
+ls -l "$OUT_NAME"
 rm -rf pkg rootfs.img update_raw.img
 echo "[*] packaging done"

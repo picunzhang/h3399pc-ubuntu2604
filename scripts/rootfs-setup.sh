@@ -1,8 +1,25 @@
 #!/bin/bash
-# Runs INSIDE the arm64 Ubuntu 26.04 chroot (via qemu-user/binfmt).
+# Runs INSIDE the arm64 Ubuntu chroot (22.04 jammy or 26.04 resolute) via
+# qemu-user/binfmt on the GitHub runner.
 set -euo pipefail
 export DEBIAN_FRONTEND=noninteractive
 export LC_ALL=C.UTF-8
+
+. /etc/os-release
+DISTRO_VERSION="${VERSION_ID:-unknown}"
+CODENAME="${VERSION_CODENAME:-unknown}"
+echo "[rootfs] Ubuntu $DISTRO_VERSION ($CODENAME)"
+
+# Ubuntu Base 22.04 only ships a minimal sources.list; make sure the
+# components needed below (universe etc.) are available.
+if [ "$DISTRO_VERSION" = "22.04" ]; then
+  cat > /etc/apt/sources.list <<'SRC'
+deb http://ports.ubuntu.com/ubuntu-ports/ jammy main restricted universe multiverse
+deb http://ports.ubuntu.com/ubuntu-ports/ jammy-updates main restricted universe multiverse
+deb http://ports.ubuntu.com/ubuntu-ports/ jammy-security main restricted universe multiverse
+SRC
+  rm -f /etc/apt/sources.list.d/ubuntu.sources
+fi
 
 echo "[rootfs] apt-get update"
 apt-get update -q
@@ -14,7 +31,34 @@ apt-get install -y -q --no-install-recommends \
   curl wget nano vim-tiny less ethtool \
   iproute2 iputils-ping usbutils pciutils lsb-release \
   bash-completion rsync unzip zip e2fsprogs parted \
-  wpasupplicant iw rfkill linux-firmware-realtek
+  wpasupplicant iw rfkill bluez alsa-utils i2c-tools
+
+# WiFi / BT firmware.
+# - Resolute (26.04) ships split linux-firmware-* packages with .zst files
+#   (the runner's build-rootfs.sh decompresses them after the chroot exits).
+# - Jammy (22.04) only has the monolithic linux-firmware deb; download it and
+#   copy just the Broadcom/Cypress and Realtek directories we need.
+if apt-cache show linux-firmware-realtek >/dev/null 2>&1; then
+  apt-get install -y -q --no-install-recommends linux-firmware-realtek
+fi
+if apt-cache show linux-firmware-broadcom-wireless >/dev/null 2>&1; then
+  apt-get install -y -q --no-install-recommends linux-firmware-broadcom-wireless
+else
+  echo "[rootfs] extracting selected firmware from monolithic linux-firmware"
+  cd /tmp
+  apt-get download -q linux-firmware
+  rm -rf /tmp/lfw
+  mkdir -p /tmp/lfw
+  dpkg-deb -x /tmp/linux-firmware_*.deb /tmp/lfw
+  mkdir -p /lib/firmware
+  for d in brcm cypress rtw88 rtlwifi; do
+    if [ -d "/tmp/lfw/lib/firmware/$d" ]; then
+      cp -a "/tmp/lfw/lib/firmware/$d" /lib/firmware/
+    fi
+  done
+  rm -rf /tmp/lfw /tmp/linux-firmware_*.deb
+  cd /
+fi
 
 # hostname / hosts
 echo "h3399pc" > /etc/hostname
@@ -65,8 +109,18 @@ DHCP=yes
 NET
 ln -sf /run/systemd/resolve/stub-resolv.conf /etc/resolv.conf
 
-# enable services offline
+# enable services offline (also add explicit wants symlinks as a fallback)
 systemctl enable systemd-networkd.service systemd-resolved.service systemd-timesyncd.service ssh.service >/dev/null 2>&1 || true
+systemctl enable bluetooth.service >/dev/null 2>&1 || true
+mkdir -p /etc/systemd/system/multi-user.target.wants /etc/systemd/system/sockets.target.wants
+for s in ssh.service systemd-networkd.service systemd-resolved.service systemd-timesyncd.service bluetooth.service; do
+  if [ -e "/lib/systemd/system/$s" ]; then
+    ln -sf "/lib/systemd/system/$s" "/etc/systemd/system/multi-user.target.wants/$s"
+  fi
+done
+if [ -e /lib/systemd/system/systemd-networkd.socket ]; then
+  ln -sf /lib/systemd/system/systemd-networkd.socket /etc/systemd/system/sockets.target.wants/systemd-networkd.socket
+fi
 
 # serial console on ttyS2 (RK3399 UART2)
 mkdir -p /etc/systemd/system/getty.target.wants

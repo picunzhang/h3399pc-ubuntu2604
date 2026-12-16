@@ -1,4 +1,4 @@
-name: Build H3399PC Ubuntu 26.04 firmware
+name: Build H3399PC Ubuntu 22.04 & 26.04 firmware
 
 on:
   push:
@@ -8,17 +8,17 @@ on:
 permissions:
   contents: write
 
+env:
+  WORK: /mnt/ciwork
+  ORIG_FW_URL: https://files.kos.org.cn/rockchip/H3399PC/RK3399_ubuntu_20230216.7z
+  KERNEL_TARBALL: https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.12.tar.xz
+  ROCKSHA: 06049f3eb612de5d1a3866bffeb1d8d7dabaef4fd38b07decd79380f5af5a36
+  KERNEL_RELEASE: "6.12.0"
+
 jobs:
-  build:
+  kernel:
     runs-on: ubuntu-latest
     timeout-minutes: 360
-    env:
-      WORK: /mnt/ciwork
-      ORIG_FW_URL: https://files.kos.org.cn/rockchip/H3399PC/RK3399_ubuntu_20230216.7z
-      UBUNTU_BASE_URL: https://cdimage.ubuntu.com/ubuntu-base/releases/26.04/release/ubuntu-base-26.04.1-base-arm64.tar.gz
-      UBUNTU_BASE_SHA256: 5a1906794ced63a71a8119c3f211ef5f0bbe0a243001b4bbd41fdf80c5b219fd
-      KERNEL_TARBALL: https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.12.tar.xz
-      ROCKSHA: 06049f3eb612de5d1a3866bffe4b1d8d7dabaef4fd38b07decd79380f5af5a36
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -29,22 +29,14 @@ jobs:
           sudo chown "$USER":"$USER" "$WORK"
           df -h "$WORK" /
 
-      - name: Restore cached build outputs
-        id: cache
-        uses: actions/cache@v4
-        with:
-          path: /mnt/ciwork/cache
-          key: h3399pc-build-cache-v3
-
-      - name: Install build dependencies
+      - name: Install kernel build dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             build-essential gcc-aarch64-linux-gnu binutils-aarch64-linux-gnu \
             bc bison flex libssl-dev libelf-dev libncurses-dev \
-            cpio kmod zstd xz-utils 7zip \
-            qemu-user qemu-user-binfmt binfmt-support e2fsprogs device-tree-compiler \
-            file rsync
+            cpio kmod zstd xz-utils 7zip e2fsprogs \
+            device-tree-compiler file rsync
 
       - name: Fetch Rockchip packing tools
         run: |
@@ -61,9 +53,17 @@ jobs:
             "https://raw.githubusercontent.com/rockchip-linux/rkbin/master/tools/resource_tool"
           chmod +x "$WORK/resource_tool"
 
-      - name: Extract board files from original Ubuntu firmware
+      - name: Restore kernel build cache
+        id: cache
+        uses: actions/cache@v4
+        with:
+          path: /mnt/ciwork/kcache
+          key: h3399pc-kernel-v4-drv
+
+      - name: Extract board files, logos and BT firmware from original firmware
         if: steps.cache.outputs.cache-hit != 'true'
         run: |
+          set -e
           cd "$WORK"
           curl -L --retry 10 --retry-all-errors --retry-delay 5 -C - -o orig_ubuntu.7z "$ORIG_FW_URL"
           ls -l orig_ubuntu.7z
@@ -72,144 +72,310 @@ jobs:
           echo "ORIG_IMG=$ORIG_IMG ($(stat -c %s "$ORIG_IMG") bytes)"
           mkdir -p orig_rki orig_fw resorig/out
           ./rkImageMaker -unpack "$ORIG_IMG" orig_rki
-          ls -l orig_rki
           ./afptool -unpack orig_rki/firmware.img orig_fw
-          ls -l orig_fw
-          # afptool puts images either in orig_fw/ or orig_fw/Image/ depending on version
           IMGDIR=orig_fw/Image
           [ -d "$IMGDIR" ] || IMGDIR=orig_fw
           echo "IMGDIR=$IMGDIR"
           mkdir -p board
           cp "$IMGDIR/MiniLoaderAll.bin" "$IMGDIR/parameter.txt" "$IMGDIR/trust.img" "$IMGDIR/uboot.img" board/
-          cp "$IMGDIR/boot.img" board/boot_orig.img
-          ls -l board
-          python3 "$GITHUB_WORKSPACE/scripts/split_bootimg.py" board/boot_orig.img --outdir "$WORK"
-          mv second.img resource_orig.img
+          cp "$IMGDIR/boot.img" "$WORK/boot_orig.img"
+          python3 "$GITHUB_WORKSPACE/scripts/split_bootimg.py" "$WORK/boot_orig.img" --outdir "$WORK"
+          mv "$WORK/second.img" "$WORK/resource_orig.img"
           (cd resorig && ../resource_tool --unpack --image=../resource_orig.img >/dev/null)
-          ls -l resorig/out
-          # drop the multi-GB intermediates before the kernel build
-          rm -rf orig_ubuntu orig_ubuntu.7z orig_rki orig_fw "$ORIG_IMG" board/boot_orig.img resource_orig.img kernel.img
+          cp resorig/out/logo.bmp resorig/out/logo_kernel.bmp .
+          # Broadcom BCM4356A2 Bluetooth patch (not shipped by linux-firmware)
+          rm -f BCM4356A2.hcd
+          debugfs -R "dump /system/etc/firmware/BCM4356A2.hcd $WORK/BCM4356A2.hcd" "$IMGDIR/rootfs.img" 2>/dev/null || true
+          if [ ! -s BCM4356A2.hcd ]; then
+            debugfs -R "dump /etc/firmware/bcm4356a2.hcd $WORK/BCM4356A2.hcd" "$IMGDIR/rootfs.img" 2>/dev/null || true
+          fi
+          if [ ! -s BCM4356A2.hcd ]; then
+            echo "ERROR: BCM4356A2.hcd not found in original rootfs" >&2
+            exit 1
+          fi
+          ls -l BCM4356A2.hcd logo.bmp logo_kernel.bmp board
+          rm -rf orig_ubuntu orig_ubuntu.7z orig_rki orig_fw "$ORIG_IMG" boot_orig.img resource_orig.img board/boot_orig.img
           df -h "$WORK"
 
-      - name: Download Ubuntu Base 26.04.1 arm64
+      - name: Download and build Linux 6.12 for H3399PC
         if: steps.cache.outputs.cache-hit != 'true'
         run: |
-          cd "$WORK"
-          curl -L --retry 5 --retry-all-errors -o ubuntu-base-26.04.1-base-arm64.tar.gz "$UBUNTU_BASE_URL"
-          echo "$UBUNTU_BASE_SHA256  ubuntu-base-26.04.1-base-arm64.tar.gz" | sha256sum -c -
-          ls -l ubuntu-base-26.04.1-base-arm64.tar.gz
-
-      - name: Download Linux 6.12 source
-        if: steps.cache.outputs.cache-hit != 'true'
-        run: |
+          set -e
           cd "$WORK"
           curl -L --retry 5 --retry-all-errors -o linux-6.12.tar.xz "$KERNEL_TARBALL"
           tar -xJf linux-6.12.tar.xz
           rm -f linux-6.12.tar.xz
-          echo "LINUX_DIR=$WORK/linux-6.12" >> "$GITHUB_ENV"
-          ls -d linux-6.12
-
-      - name: Configure and build arm64 kernel (RK3399)
-        if: steps.cache.outputs.cache-hit != 'true'
-        run: |
-          echo "LINUX_DIR=$WORK/linux-6.12" >> "$GITHUB_ENV"
-          cd "$WORK/linux-6.12"
+          cd linux-6.12
+          # Ensure patch files end with a newline (the connector strips trailing newlines)
+          for p in "$GITHUB_WORKSPACE"/patches/*.patch; do
+            [ -z "$(tail -c 1 "$p")" ] || printf '\n' >> "$p"
+          done
+          # H3399PC board DTS (derived from mainline rk3399-firefly.dts) + LT8912B fixed-mode patch
+          patch -p1 -l --forward < "$GITHUB_WORKSPACE/patches/lt8912b-fixed-mode.patch"
+          cp arch/arm64/boot/dts/rockchip/rk3399-firefly.dts arch/arm64/boot/dts/rockchip/rk3399-h3399pc.dts
+          patch -p1 -l --forward < "$GITHUB_WORKSPACE/patches/board-h3399pc-dts.patch"
+          echo 'dtb-$(CONFIG_ARCH_ROCKCHIP) += rk3399-h3399pc.dtb' >> arch/arm64/boot/dts/rockchip/Makefile
           make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- defconfig
+          scripts/config --module RTW88 --module RTW88_8821CU --module RTL8XXXU \
+            --module RTL8723BS --module BT_HCIBTUSB
           make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- olddefconfig
+          grep -E 'CONFIG_DRM_LONTIUM_LT8912B=m|CONFIG_SND_SOC_ES8316=m|CONFIG_DRM_DISPLAY_CONNECTOR=m|CONFIG_BRCMFMAC=m|CONFIG_RTW88_8821CU=m' .config
           make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- -j"$(nproc)" Image modules
-          make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- rockchip/rk3399-firefly.dtb
-          ls -l arch/arm64/boot/Image arch/arm64/boot/dts/rockchip/rk3399-firefly.dtb
+          make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- -j"$(nproc)" rockchip/rk3399-h3399pc.dtb
+          ls -l arch/arm64/boot/Image arch/arm64/boot/dts/rockchip/rk3399-h3399pc.dtb
           cat include/config/kernel.release
 
-      - name: Build Ubuntu 26.04 rootfs
+      - name: Install modules, pack boot.img and stage kernel cache
         if: steps.cache.outputs.cache-hit != 'true'
         run: |
-          chmod +x scripts/build-rootfs.sh scripts/rootfs-setup.sh
-          sudo env ROOTFS="$WORK/rootfs" BASE_TARBALL="$WORK/ubuntu-base-26.04.1-base-arm64.tar.gz" \
-            LINUX_DIR="$WORK/linux-6.12" PATH="$PATH" bash "$GITHUB_WORKSPACE/scripts/build-rootfs.sh"
-
-      - name: Build boot.img and resource.img
-        if: steps.cache.outputs.cache-hit != 'true'
-        run: |
+          set -e
           cd "$WORK"
-          cp linux-6.12/arch/arm64/boot/dts/rockchip/rk3399-firefly.dtb rk-kernel.dtb
-          cp resorig/out/logo.bmp resorig/out/logo_kernel.bmp .
+          rm -rf modout
+          mkdir -p modout
+          make -C linux-6.12 ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- \
+            INSTALL_MOD_PATH="$WORK/modout" modules_install >/dev/null
+          KREL=$(cat linux-6.12/include/config/kernel.release)
+          echo "KREL=$KREL"
+          [ "$KREL" = "$KERNEL_RELEASE" ] || { echo "kernel release mismatch: $KREL"; exit 1; }
+          rm -f "modout/lib/modules/$KREL/build" "modout/lib/modules/$KREL/source"
+          tar -I 'zstd -T0 -3' -cf modules.tar.zst -C modout .
+          cp linux-6.12/arch/arm64/boot/dts/rockchip/rk3399-h3399pc.dtb rk-kernel.dtb
           fdtput -t s rk-kernel.dtb /chosen bootargs \
             "console=tty0 console=ttyS2,1500000n8 earlycon=uart8250,mmio32,0xff1a0000 rw root=PARTUUID=614e0000-0000-4b53-8000-1d28000054a9 rootfstype=ext4 rootwait"
           fdtget -t s rk-kernel.dtb /chosen bootargs
           ./resource_tool --pack --image=resource_new.img rk-kernel.dtb logo.bmp logo_kernel.bmp
           python3 "$GITHUB_WORKSPACE/scripts/mkbootimg.py" --kernel linux-6.12/arch/arm64/boot/Image \
             --second resource_new.img --out boot_new.img
-          ls -l boot_new.img resource_new.img linux-6.12/arch/arm64/boot/Image
-          rm -rf "$WORK/linux-6.12" ubuntu-base-26.04.1-base-arm64.tar.gz resorig rk-kernel.dtb logo.bmp logo_kernel.bmp
-          # stage cacheable outputs for fast retries
-          sudo rm -rf cache
-          sudo mkdir -p cache
-          sudo cp -a board cache/board
-          sudo cp -a rootfs cache/rootfs
-          sudo cp boot_new.img cache/boot.img
-          sudo chown -R "$USER":"$USER" cache
-          du -sh cache
+          rm -rf kcache
+          mkdir -p kcache
+          cp -a board kcache/board
+          cp boot_new.img kcache/boot.img
+          cp modules.tar.zst kcache/modules.tar.zst
+          cp BCM4356A2.hcd kcache/BCM4356A2.hcd
+          rm -rf linux-6.12 modout rk-kernel.dtb logo.bmp logo_kernel.bmp \
+                 resource_new.img boot_new.img modules.tar.zst BCM4356A2.hcd
+          du -sh kcache
+          ls -l kcache kcache/board
           df -h "$WORK"
 
-      - name: Save build cache
+      - name: Save kernel build cache
         if: steps.cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@v4
         with:
-          path: /mnt/ciwork/cache
-          key: h3399pc-build-cache-v3
+          path: /mnt/ciwork/kcache
+          key: h3399pc-kernel-v4-drv
 
-      - name: Restore outputs from cache
-        if: steps.cache.outputs.cache-hit == 'true'
+      - name: Upload kernel outputs
+        uses: actions/upload-artifact@v4
+        with:
+          name: kernel-out
+          path: /mnt/ciwork/kcache/
+          retention-days: 7
+
+  rootfs:
+    needs: kernel
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - version: "22.04"
+            tag: "2204"
+            out_name: H3399PC_Ubuntu2204_arm64_update.img
+            base_url: https://cdimage.ubuntu.com/ubuntu-base/releases/22.04/release/ubuntu-base-22.04.5-base-arm64.tar.gz
+            base_sha: 075d4abd2817a5023ab0a82f5cb314c5ec0aa64a9c0b40fd3154ca3bfdae979f
+          - version: "26.04"
+            tag: "2604"
+            out_name: H3399PC_Ubuntu2604_arm64_update.img
+            base_url: https://cdimage.ubuntu.com/ubuntu-base/releases/26.04/release/ubuntu-base-26.04.1-base-arm64.tar.gz
+            base_sha: 5a1906794ced63a71a8119c3f211ef5f0bbe0a243001b4bbd41fdf80c5b219fd
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Prepare working directory
+        run: |
+          sudo mkdir -p "$WORK"
+          sudo chown "$USER":"$USER" "$WORK"
+          df -h "$WORK" /
+
+      - name: Install rootfs and packing dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            qemu-user qemu-user-binfmt binfmt-support e2fsprogs \
+            zstd xz-utils 7zip kmod device-tree-compiler file rsync curl \
+            ca-certificates
+
+      - name: Fetch Rockchip packing tools
         run: |
           cd "$WORK"
-          ls -la cache || true
-          sudo cp -a cache/board board
-          cp cache/boot.img boot_new.img
-          sudo cp -a cache/rootfs rootfs
-          ls -l board boot_new.img
-          ls rootfs | head
+          curl -fsSL --retry 5 -o rockdev-tools.zip \
+            "https://github.com/ArmSoM/rockchip-tools/raw/main/downloads/firmware-pack-tools/rockdev-linux-directory-snapshot.zip"
+          echo "$ROCKSHA  rockdev-tools.zip" | sha256sum -c -
+          7z x -y -orockdev-tools rockdev-tools.zip >/dev/null
+          AFPT=$(find "$WORK/rockdev-tools" -name afptool -type f | head -1)
+          RKIM=$(find "$WORK/rockdev-tools" -name rkImageMaker -type f | head -1)
+          install -m755 "$AFPT" "$WORK/afptool"
+          install -m755 "$RKIM" "$WORK/rkImageMaker"
+
+      - name: Download kernel outputs
+        uses: actions/download-artifact@v4
+        with:
+          name: kernel-out
+          path: /mnt/ciwork/kout
+
+      - name: Download Ubuntu Base ${{ matrix.version }} arm64
+        run: |
+          cd "$WORK"
+          curl -L --retry 5 --retry-all-errors -o base.tar.gz "${{ matrix.base_url }}"
+          echo "${{ matrix.base_sha }}  base.tar.gz" | sha256sum -c -
+          ls -l base.tar.gz
+
+      - name: Stage board files
+        run: |
+          cd "$WORK"
+          ls -l kout kout/board
+          cp -a kout/board board
+          cp kout/boot.img boot_new.img
+          cp kout/modules.tar.zst .
+          cp kout/BCM4356A2.hcd .
+          ls -l board boot_new.img modules.tar.zst BCM4356A2.hcd
+
+      - name: Build Ubuntu ${{ matrix.version }} rootfs
+        run: |
+          chmod +x scripts/build-rootfs.sh scripts/rootfs-setup.sh
+          sudo env ROOTFS="$WORK/rootfs" BASE_TARBALL="$WORK/base.tar.gz" \
+            MODULES_TAR="$WORK/modules.tar.zst" KERNEL_RELEASE="$KERNEL_RELEASE" \
+            BCM_HCD="$WORK/BCM4356A2.hcd" PATH="$PATH" \
+            bash "$GITHUB_WORKSPACE/scripts/build-rootfs.sh"
 
       - name: Create rootfs.img and update.img
         run: |
           chmod +x scripts/make_image.sh
-          sudo env WORK="$WORK" bash "$GITHUB_WORKSPACE/scripts/make_image.sh"
+          sudo env WORK="$WORK" OUT_NAME="${{ matrix.out_name }}" \
+            bash "$GITHUB_WORKSPACE/scripts/make_image.sh"
 
       - name: Verify update image
         run: |
+          set -e
           cd "$WORK"
-          rm -rf verify && mkdir -p verify verify/fw
-          ./rkImageMaker -unpack H3399PC_Ubuntu2604_arm64_update.img verify
+          IMG="${{ matrix.out_name }}"
+          rm -rf verify
+          mkdir -p verify verify/fw
+          ./rkImageMaker -unpack "$IMG" verify
           ./afptool -unpack verify/firmware.img verify/fw
-          ls -l verify/fw verify/fw/Image 2>/dev/null || ls -lR verify/fw | head -40
-          sha256sum H3399PC_Ubuntu2604_arm64_update.img
+          IMGDIR=verify/fw/Image
+          [ -d "$IMGDIR" ] || IMGDIR=verify/fw
+          ls -l "$IMGDIR"
+          RFS="$IMGDIR/rootfs.img"
+          ls -l "$RFS"
+          # 1. OS version
+          debugfs -R "cat /usr/lib/os-release" "$RFS" 2>/dev/null > os-release.txt
+          grep "VERSION_ID\|PRETTY_NAME" os-release.txt
+          grep -q "VERSION_ID=\"${{ matrix.version }}\"" os-release.txt
+          # 2. Board firmware files (Broadcom 4356 + BCM4356A2.hcd)
+          FWROOT=/usr/lib/firmware
+          if ! debugfs -R "ls $FWROOT/brcm" "$RFS" 2>/dev/null | grep -q brcmfmac; then
+            FWROOT=/lib/firmware
+          fi
+          echo "FWROOT=$FWROOT"
+          debugfs -R "ls $FWROOT/brcm" "$RFS" 2>/dev/null > fw-brcm.txt
+          grep -q "brcmfmac4356-sdio.bin" fw-brcm.txt
+          grep -q "brcmfmac4356-sdio.firefly,firefly-rk3399.txt" fw-brcm.txt
+          grep -q "brcmfmac4356-sdio.AP6356S.txt" fw-brcm.txt
+          grep -q "BCM4356A2.hcd" fw-brcm.txt
+          debugfs -R "stat $FWROOT/brcm/BCM4356A2.hcd" "$RFS" 2>/dev/null | grep -q "Type: regular"
+          debugfs -R "stat $FWROOT/cypress/cyfmac4356-sdio.bin" "$RFS" 2>/dev/null | grep -q "Type: regular"
+          Z=$(debugfs -R "ls $FWROOT/brcm" "$RFS" 2>/dev/null | grep -c '\.zst' || true)
+          [ "$Z" -eq 0 ] || { echo "ERROR: compressed firmware left under brcm: $Z"; exit 1; }
+          # 3. Kernel modules + depmod index
+          MODROOT=/usr/lib/modules
+          if ! debugfs -R "stat $MODROOT/$KERNEL_RELEASE/modules.dep" "$RFS" 2>/dev/null | grep -q "Type: regular"; then
+            MODROOT=/lib/modules
+          fi
+          echo "MODROOT=$MODROOT"
+          debugfs -R "cat $MODROOT/$KERNEL_RELEASE/modules.dep" "$RFS" 2>/dev/null > modules.dep
+          for m in lontium-lt8912b.ko display-connector.ko dw-mipi-dsi.ko dw-hdmi.ko \
+                   snd-soc-es8316.ko brcmfmac.ko hci_uart.ko btbcm.ko rtw88_8821cu.ko; do
+            grep -q "$m" modules.dep || { echo "ERROR: missing module $m"; exit 1; }
+          done
+          # 4. Bluetooth service enabled
+          debugfs -R "stat /etc/systemd/system/multi-user.target.wants/bluetooth.service" "$RFS" 2>/dev/null | grep -q "Type: symlink"
+          stat -c '%n %s bytes' "$IMG" "$RFS"
+          sha256sum "$IMG"
 
       - name: Compress artifact
         run: |
+          set -e
           cd "$WORK"
-          zstd -T0 -3 -q -f -o H3399PC_Ubuntu2604_arm64_update.img.zst H3399PC_Ubuntu2604_arm64_update.img
-          sha256sum H3399PC_Ubuntu2604_arm64_update.img H3399PC_Ubuntu2604_arm64_update.img.zst > SHA256SUMS.txt
-          cat SHA256SUMS.txt
-          ls -lh H3399PC_Ubuntu2604_arm64_update.img*.zst
-          SZ=$(stat -c %s H3399PC_Ubuntu2604_arm64_update.img.zst)
-          if [ "$SZ" -gt 1900000000 ]; then
-            split -b 1800M -d -a 2 H3399PC_Ubuntu2604_arm64_update.img.zst H3399PC_Ubuntu2604_arm64_update.img.zst.part
-          fi
-          ls -lh H3399PC_Ubuntu2604_arm64_update.img.zst* SHA256SUMS.txt
+          IMG="${{ matrix.out_name }}"
+          zstd -T0 -3 -q -f -o "$IMG.zst" "$IMG"
+          sha256sum "$IMG.zst" > "$IMG.zst.sha256"
+          cat "$IMG.zst.sha256"
+          ls -lh "$IMG" "$IMG.zst"
+          rm -rf dist
+          mkdir -p dist
+          mv "$IMG.zst" "$IMG.zst.sha256" dist/
+          rm -f "$IMG"
 
+      - name: Upload firmware artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ matrix.tag }}
+          path: /mnt/ciwork/dist/
+          retention-days: 7
+
+  release:
+    needs: rootfs
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download 22.04 artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: dist-2204
+          path: dist
+      - name: Download 26.04 artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: dist-2604
+          path: dist
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          cd "$WORK"
-          TAG="v26.04.1-build${{ github.run_number }}"
+          set -e
+          ls -lR dist
+          cat dist/*.sha256 > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          TAG="v2026.12-drv${{ github.run_number }}"
           cat > release-notes.md <<EOF
-          # H3399PC (RK3399) Ubuntu 26.04.1 LTS firmware
+          # H3399PC (RK3399) Ubuntu 22.04 & 26.04 firmware (driver-ported)
 
-          - Base rootfs: Ubuntu Base 26.04.1 (resolute) arm64
-          - Kernel: mainline Linux 6.12 LTS (rk3399-firefly DTB, grown from the stock vendor device tree)
-          - Bootloader / partition table: taken unchanged from the vendor RK3399 Ubuntu 20230216 image
-          - Default accounts: root/root, ubuntu/ubuntu (change after first login)
+          Two firmware images built from the same RK3399 mainline 6.12 kernel and board DTS:
+
+          - **Ubuntu 22.04.5 LTS (jammy) arm64** — H3399PC_Ubuntu2204_arm64_update.img.zst
+          - **Ubuntu 26.04.1 LTS (resolute) arm64** — H3399PC_Ubuntu2604_arm64_update.img.zst
+
+          Board support ported from the vendor H3399PC DTB (Firefly-RK3399 lineage):
+
+          - Board DTS: rk3399-h3399pc.dts (model H3399PC / compatible firefly,firefly-rk3399)
+          - HDMI 1: DW-HDMI with SoC internal DDC/HDMI-I2C pinctrl (i2c3 disabled as in vendor DT)
+          - HDMI 2: MIPI DSI1 -> Lontium LT8912B bridge (i2c2 0x48, reset GPIO2_A2), with
+            LT8912B driver patch for HPD/cable status and fixed 1920x1080@60 fallback mode
+            when no EDID is available, plus hdmi-connector display-connector bridge
+          - Audio: Everest ES8316 codec (i2c1 0x10, MCLK from SCLK_I2S_8CH_OUT) + simple-audio-card
+            on i2s1, speaker amp enable GPIO3_D6 hogged on, HDMI audio (hdmi-sound/i2s2) enabled
+          - WiFi: AP6356S (BCM4356 SDIO, brcmfmac) with brcmfmac4356-sdio firmware, CLM blob and
+            firefly,firefly-rk3399 NVRAM; Realtek USB WiFi drivers (RTW88 8821CU, RTL8XXXU, RTL8723BS) enabled
+          - Bluetooth: BCM4356A2 over UART0 (serdev, hci_uart/btbcm), reset/wake GPIOs, ext clock
+            from RK808, BCM4356A2.hcd extracted from vendor rootfs, bluez enabled
+          - Storage/USB/PCIe/GbE/RTC/PMIC: RK3399 mainline drivers (eMMC, SD, SDIO0, dwmac-rk,
+            dwc3/ehci/ohci, fusb302, pcie-rockchip, rk808, tsadc, ttyS2)
+
+          Default accounts: root/root, ubuntu/ubuntu (change after first login).
+          Run \`h3399pc-hwcheck\` after first boot to dump DRM connectors, sound cards, WiFi/BT/USB/PCIe status.
 
           Flash with Rockchip AndroidTool / RKDevTool via USB (Loader mode).
 
@@ -217,7 +383,7 @@ jobs:
           EOF
           gh release create "$TAG" \
             --repo "${{ github.repository }}" \
-            --title "H3399PC Ubuntu 26.04.1 LTS ($TAG)" \
+            --title "H3399PC Ubuntu 22.04 & 26.04 LTS firmware (driver-ported, $TAG)" \
             --notes-file release-notes.md \
-            H3399PC_Ubuntu2604_arm64_update.img.zst* SHA256SUMS.txt
+            dist/*.zst SHA256SUMS.txt
           echo "RELEASE_TAG=$TAG" >> "$GITHUB_ENV"

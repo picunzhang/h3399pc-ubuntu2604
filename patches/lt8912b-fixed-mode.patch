@@ -1,0 +1,58 @@
+--- a/drivers/gpu/drm/bridge/lontium-lt8912b.c
++++ b/drivers/gpu/drm/bridge/lontium-lt8912b.c
+@@ -13,6 +13,7 @@
+ #include <drm/drm_probe_helper.h>
+ #include <drm/drm_atomic_helper.h>
+ #include <drm/drm_edid.h>
++#include <drm/drm_modes.h>
+ #include <drm/drm_mipi_dsi.h>
+ #include <drm/drm_of.h>
+ 
+@@ -422,19 +423,42 @@
+ 	.atomic_destroy_state = drm_atomic_helper_connector_destroy_state,
+ };
+ 
++/* Fallback mode when no EDID can be read (e.g. connector has no DDC bus) */
++static const struct drm_display_mode lt8912_default_mode = {
++	.clock = 148500,
++	.hdisplay = 1920,
++	.hsync_start = 2008,
++	.hsync_end = 2052,
++	.htotal = 2200,
++	.vdisplay = 1080,
++	.vsync_start = 1084,
++	.vsync_end = 1089,
++	.vtotal = 1125,
++	.flags = DRM_MODE_FLAG_NHSYNC | DRM_MODE_FLAG_NVSYNC,
++	.type = DRM_MODE_TYPE_DRIVER | DRM_MODE_TYPE_PREFERRED,
++	.name = "1920x1080",
++};
++
+ static int lt8912_connector_get_modes(struct drm_connector *connector)
+ {
+ 	const struct drm_edid *drm_edid;
+ 	struct lt8912 *lt = connector_to_lt8912(connector);
+ 	u32 bus_format = MEDIA_BUS_FMT_RGB888_1X24;
+-	int ret, num;
++	struct drm_display_mode *mode;
++	int ret, num = 0;
+ 
+ 	drm_edid = drm_bridge_edid_read(lt->hdmi_port, connector);
+ 	drm_edid_connector_update(connector, drm_edid);
+-	if (!drm_edid)
+-		return 0;
++	if (drm_edid)
++		num = drm_edid_connector_add_modes(connector);
+ 
+-	num = drm_edid_connector_add_modes(connector);
++	if (num == 0) {
++		mode = drm_mode_duplicate(connector->dev, &lt8912_default_mode);
++		if (mode) {
++			drm_mode_probed_add(connector, mode);
++			num = 1;
++		}
++	}
+ 
+ 	ret = drm_display_info_set_bus_formats(&connector->display_info,
+ 					       &bus_format, 1);
+# end of LT8912B patch
