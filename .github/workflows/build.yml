@@ -40,18 +40,33 @@ jobs:
 
       - name: Fetch Rockchip packing tools
         run: |
+          set -euxo pipefail
           cd "$WORK"
-          curl -fsSL --retry 5 -o rockdev-tools.zip \
-            "https://github.com/ArmSoM/rockchip-tools/raw/main/downloads/firmware-pack-tools/rockdev-linux-directory-snapshot.zip"
-          echo "$ROCKSHA  rockdev-tools.zip" | sha256sum -c -
+          ok=0
+          for url in \
+            "https://github.com/ArmSoM/rockchip-tools/raw/main/downloads/firmware-pack-tools/rockdev-linux-directory-snapshot.zip" \
+            "https://raw.githubusercontent.com/ArmSoM/rockchip-tools/main/downloads/firmware-pack-tools/rockdev-linux-directory-snapshot.zip"; do
+            rm -f rockdev-tools.zip
+            if curl -fsSL --retry 5 --retry-all-errors --retry-delay 3 -o rockdev-tools.zip "$url"; then
+              if echo "$ROCKSHA  rockdev-tools.zip" | sha256sum -c -; then
+                ok=1
+                break
+              fi
+            fi
+          done
+          [ "$ok" = 1 ] || { echo "ERROR: failed to download Rockchip packing tools"; exit 1; }
+          rm -rf rockdev-tools
           7z x -y -orockdev-tools rockdev-tools.zip >/dev/null
+          find rockdev-tools -maxdepth 4 -type f | head -40
           AFPT=$(find "$WORK/rockdev-tools" -name afptool -type f | head -1)
           RKIM=$(find "$WORK/rockdev-tools" -name rkImageMaker -type f | head -1)
+          [ -n "$AFPT" ] && [ -n "$RKIM" ]
           install -m755 "$AFPT" "$WORK/afptool"
           install -m755 "$RKIM" "$WORK/rkImageMaker"
-          curl -fsSL --retry 5 -o "$WORK/resource_tool" \
+          curl -fsSL --retry 5 --retry-all-errors --retry-delay 3 -o "$WORK/resource_tool" \
             "https://raw.githubusercontent.com/rockchip-linux/rkbin/master/tools/resource_tool"
           chmod +x "$WORK/resource_tool"
+          ls -l "$WORK/afptool" "$WORK/rkImageMaker" "$WORK/resource_tool"
 
       - name: Restore kernel build cache
         id: cache
@@ -210,15 +225,29 @@ jobs:
 
       - name: Fetch Rockchip packing tools
         run: |
+          set -euxo pipefail
           cd "$WORK"
-          curl -fsSL --retry 5 -o rockdev-tools.zip \
-            "https://github.com/ArmSoM/rockchip-tools/raw/main/downloads/firmware-pack-tools/rockdev-linux-directory-snapshot.zip"
-          echo "$ROCKSHA  rockdev-tools.zip" | sha256sum -c -
+          ok=0
+          for url in \
+            "https://github.com/ArmSoM/rockchip-tools/raw/main/downloads/firmware-pack-tools/rockdev-linux-directory-snapshot.zip" \
+            "https://raw.githubusercontent.com/ArmSoM/rockchip-tools/main/downloads/firmware-pack-tools/rockdev-linux-directory-snapshot.zip"; do
+            rm -f rockdev-tools.zip
+            if curl -fsSL --retry 5 --retry-all-errors --retry-delay 3 -o rockdev-tools.zip "$url"; then
+              if echo "$ROCKSHA  rockdev-tools.zip" | sha256sum -c -; then
+                ok=1
+                break
+              fi
+            fi
+          done
+          [ "$ok" = 1 ] || { echo "ERROR: failed to download Rockchip packing tools"; exit 1; }
+          rm -rf rockdev-tools
           7z x -y -orockdev-tools rockdev-tools.zip >/dev/null
           AFPT=$(find "$WORK/rockdev-tools" -name afptool -type f | head -1)
           RKIM=$(find "$WORK/rockdev-tools" -name rkImageMaker -type f | head -1)
+          [ -n "$AFPT" ] && [ -n "$RKIM" ]
           install -m755 "$AFPT" "$WORK/afptool"
           install -m755 "$RKIM" "$WORK/rkImageMaker"
+          ls -l "$WORK/afptool" "$WORK/rkImageMaker"
 
       - name: Download kernel outputs
         uses: actions/download-artifact@v4
