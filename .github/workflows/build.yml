@@ -94,7 +94,7 @@ jobs:
           SEVENZ=$(command -v 7z || command -v 7zz || true)
           [ -n "$SEVENZ" ] || { echo "ERROR: no 7z binary found"; exit 1; }
           "$SEVENZ" t orig_ubuntu.7z >/dev/null
-          7z x -y -oorig_ubuntu orig_ubuntu.7z >/dev/null
+          "$SEVENZ" x -y -oorig_ubuntu orig_ubuntu.7z >/dev/null
           ORIG_IMG=$(find orig_ubuntu -name '*.img' | head -1)
           echo "ORIG_IMG=$ORIG_IMG ($(stat -c %s "$ORIG_IMG") bytes)"
           mkdir -p orig_rki orig_fw resorig/out
@@ -148,7 +148,7 @@ jobs:
           echo 'dtb-$(CONFIG_ARCH_ROCKCHIP) += rk3399-h3399pc.dtb' >> arch/arm64/boot/dts/rockchip/Makefile
           make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- defconfig
           scripts/config --module RTW88 --module RTW88_8821CU --module RTL8XXXU \
-            --module RTL8723BS --module HCIBTUSB
+            --module RTL8723BS --module BT_HCIBTUSB
           make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- olddefconfig
           grep -E 'CONFIG_DRM_LONTIUM_LT8912B=m|CONFIG_SND_SOC_ES8316=m|CONFIG_DRM_DISPLAY_CONNECTOR=m|CONFIG_BRCMFMAC=m|CONFIG_RTW88_8821CU=m' .config
           make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- -j"$(nproc)" Image modules
