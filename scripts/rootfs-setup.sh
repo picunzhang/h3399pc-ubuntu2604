@@ -25,13 +25,19 @@ echo "[rootfs] apt-get update"
 apt-get update -q
 
 echo "[rootfs] installing packages"
-apt-get install -y -q --no-install-recommends \
-  systemd systemd-sysv systemd-resolved systemd-timesyncd udev dbus kmod \
-  libpam-systemd openssh-server sudo locales tzdata ca-certificates \
-  curl wget nano vim-tiny less ethtool \
-  iproute2 iputils-ping usbutils pciutils lsb-release \
-  bash-completion rsync unzip zip e2fsprogs parted \
+# jammy ships systemd-resolved inside the systemd package; resolute has it separate.
+PACKAGES=(
+  systemd systemd-sysv systemd-timesyncd udev dbus kmod
+  libpam-systemd openssh-server sudo locales tzdata ca-certificates
+  curl wget nano vim-tiny less ethtool
+  iproute2 iputils-ping usbutils pciutils lsb-release
+  bash-completion rsync unzip zip e2fsprogs parted
   wpasupplicant iw rfkill bluez alsa-utils i2c-tools
+)
+if apt-cache show systemd-resolved >/dev/null 2>&1; then
+  PACKAGES+=(systemd-resolved)
+fi
+apt-get install -y -q --no-install-recommends "${PACKAGES[@]}"
 
 # WiFi / BT firmware.
 # - Resolute (26.04) ships split linux-firmware-* packages with .zst files
