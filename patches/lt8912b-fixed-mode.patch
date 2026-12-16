@@ -55,3 +55,4 @@
  
  	ret = drm_display_info_set_bus_formats(&connector->display_info,
  					       &bus_format, 1);
+# end of LT8912B patch
