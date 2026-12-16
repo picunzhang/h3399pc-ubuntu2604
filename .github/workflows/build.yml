@@ -13,6 +13,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 360
     env:
+      WORK: /mnt/ciwork
       ORIG_FW_URL: https://files.kos.org.cn/rockchip/H3399PC/RK3399_ubuntu_20230216.7z
       UBUNTU_BASE_URL: https://cdimage.ubuntu.com/ubuntu-base/releases/26.04/release/ubuntu-base-26.04.1-base-arm64.tar.gz
       UBUNTU_BASE_SHA256: 5a1906794ced63a71a8119c3f211ef5f0bbe0a243001b4bbd41fdf80c5b219fd
@@ -22,17 +23,18 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Select working directory
+      - name: Prepare working directory
         run: |
-          # GitHub-hosted runners have a large temp disk under /mnt (root fs is small)
-          if sudo mkdir -p /mnt/ciwork 2>/dev/null && sudo chown "$USER":"$USER" /mnt/ciwork 2>/dev/null; then
-            WORK=/mnt/ciwork
-          else
-            WORK="$RUNNER_TEMP/ciwork"
-            mkdir -p "$WORK"
-          fi
-          echo "WORK=$WORK" >> "$GITHUB_ENV"
+          sudo mkdir -p "$WORK"
+          sudo chown "$USER":"$USER" "$WORK"
           df -h "$WORK" /
+
+      - name: Restore cached build outputs
+        id: cache
+        uses: actions/cache@v4
+        with:
+          path: /mnt/ciwork/cache
+          key: h3399pc-build-cache-v3
 
       - name: Install build dependencies
         run: |
@@ -58,9 +60,9 @@ jobs:
           curl -fsSL --retry 5 -o "$WORK/resource_tool" \
             "https://raw.githubusercontent.com/rockchip-linux/rkbin/master/tools/resource_tool"
           chmod +x "$WORK/resource_tool"
-          "$WORK/afptool" 2>&1 | head -2 || true
 
       - name: Extract board files from original Ubuntu firmware
+        if: steps.cache.outputs.cache-hit != 'true'
         run: |
           cd "$WORK"
           curl -L --retry 10 --retry-all-errors --retry-delay 5 -C - -o orig_ubuntu.7z "$ORIG_FW_URL"
@@ -90,6 +92,7 @@ jobs:
           df -h "$WORK"
 
       - name: Download Ubuntu Base 26.04.1 arm64
+        if: steps.cache.outputs.cache-hit != 'true'
         run: |
           cd "$WORK"
           curl -L --retry 5 --retry-all-errors -o ubuntu-base-26.04.1-base-arm64.tar.gz "$UBUNTU_BASE_URL"
@@ -97,6 +100,7 @@ jobs:
           ls -l ubuntu-base-26.04.1-base-arm64.tar.gz
 
       - name: Download Linux 6.12 source
+        if: steps.cache.outputs.cache-hit != 'true'
         run: |
           cd "$WORK"
           curl -L --retry 5 --retry-all-errors -o linux-6.12.tar.xz "$KERNEL_TARBALL"
@@ -106,8 +110,10 @@ jobs:
           ls -d linux-6.12
 
       - name: Configure and build arm64 kernel (RK3399)
+        if: steps.cache.outputs.cache-hit != 'true'
         run: |
-          cd "$LINUX_DIR"
+          echo "LINUX_DIR=$WORK/linux-6.12" >> "$GITHUB_ENV"
+          cd "$WORK/linux-6.12"
           make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- defconfig
           make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- olddefconfig
           make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- -j"$(nproc)" Image modules
@@ -116,12 +122,14 @@ jobs:
           cat include/config/kernel.release
 
       - name: Build Ubuntu 26.04 rootfs
+        if: steps.cache.outputs.cache-hit != 'true'
         run: |
           chmod +x scripts/build-rootfs.sh scripts/rootfs-setup.sh
           sudo env ROOTFS="$WORK/rootfs" BASE_TARBALL="$WORK/ubuntu-base-26.04.1-base-arm64.tar.gz" \
-            LINUX_DIR="$LINUX_DIR" PATH="$PATH" bash "$GITHUB_WORKSPACE/scripts/build-rootfs.sh"
+            LINUX_DIR="$WORK/linux-6.12" PATH="$PATH" bash "$GITHUB_WORKSPACE/scripts/build-rootfs.sh"
 
       - name: Build boot.img and resource.img
+        if: steps.cache.outputs.cache-hit != 'true'
         run: |
           cd "$WORK"
           cp linux-6.12/arch/arm64/boot/dts/rockchip/rk3399-firefly.dtb rk-kernel.dtb
@@ -133,41 +141,39 @@ jobs:
           python3 "$GITHUB_WORKSPACE/scripts/mkbootimg.py" --kernel linux-6.12/arch/arm64/boot/Image \
             --second resource_new.img --out boot_new.img
           ls -l boot_new.img resource_new.img linux-6.12/arch/arm64/boot/Image
-          rm -rf "$LINUX_DIR" ubuntu-base-26.04.1-base-arm64.tar.gz resorig rk-kernel.dtb logo.bmp logo_kernel.bmp
+          rm -rf "$WORK/linux-6.12" ubuntu-base-26.04.1-base-arm64.tar.gz resorig rk-kernel.dtb logo.bmp logo_kernel.bmp
+          # stage cacheable outputs for fast retries
+          sudo rm -rf cache
+          sudo mkdir -p cache
+          sudo cp -a board cache/board
+          sudo cp -a rootfs cache/rootfs
+          sudo cp boot_new.img cache/boot.img
+          sudo chown -R "$USER":"$USER" cache
+          du -sh cache
           df -h "$WORK"
+
+      - name: Save build cache
+        if: steps.cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: /mnt/ciwork/cache
+          key: h3399pc-build-cache-v3
+
+      - name: Restore outputs from cache
+        if: steps.cache.outputs.cache-hit == 'true'
+        run: |
+          cd "$WORK"
+          ls -la cache || true
+          sudo cp -a cache/board board
+          cp cache/boot.img boot_new.img
+          sudo cp -a cache/rootfs rootfs
+          ls -l board boot_new.img
+          ls rootfs | head
 
       - name: Create rootfs.img and update.img
         run: |
-          cd "$WORK"
-          USED=$(sudo du -sm rootfs | cut -f1)
-          SIZE=$(( (USED + USED/4 + 300 + 63)/64*64 ))
-          echo "rootfs used=${USED}M, ext4 image=${SIZE}M"
-          truncate -s "${SIZE}M" rootfs.img
-          sudo mke2fs -q -t ext4 -F -L linuxroot -d rootfs rootfs.img
-          sudo chown "$USER":"$USER" rootfs.img
-          rm -rf rootfs
-
-          rm -rf pkg
-          mkdir -p pkg/Image
-          cp board/MiniLoaderAll.bin board/trust.img board/uboot.img pkg/Image/
-          cp boot_new.img pkg/Image/boot.img
-          cp rootfs.img pkg/Image/rootfs.img
-          sed 's/0x00010000@0x0000a000(boot)/0x00020000@0x0000a000(boot)/' board/parameter.txt > pkg/Image/parameter.txt
-          grep -q '0x00020000@0x0000a000(boot)' pkg/Image/parameter.txt
-          cat > pkg/package-file <<'PKG'
-          package-file	package-file
-          bootloader	Image/MiniLoaderAll.bin
-          parameter	Image/parameter.txt
-          trust	Image/trust.img
-          uboot	Image/uboot.img
-          boot	Image/boot.img
-          rootfs:grow	Image/rootfs.img
-          PKG
-          (cd pkg && "$WORK/afptool" -pack ./ "$WORK/update_raw.img")
-          "$WORK/rkImageMaker" -RK3399 pkg/Image/MiniLoaderAll.bin update_raw.img \
-            H3399PC_Ubuntu2604_arm64_update.img -os_type:androidos
-          ls -l H3399PC_Ubuntu2604_arm64_update.img
-          rm -rf pkg rootfs.img update_raw.img
+          chmod +x scripts/make_image.sh
+          sudo env WORK="$WORK" bash "$GITHUB_WORKSPACE/scripts/make_image.sh"
 
       - name: Verify update image
         run: |
