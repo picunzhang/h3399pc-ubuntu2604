@@ -29,7 +29,7 @@ echo "[rootfs] installing packages"
 PACKAGES=(
   systemd systemd-sysv systemd-timesyncd udev dbus kmod
   libpam-systemd openssh-server sudo locales tzdata ca-certificates
-  curl wget nano vim-tiny less ethtool
+  curl wget nano less ethtool
   iproute2 iputils-ping usbutils pciutils lsb-release
   bash-completion rsync unzip zip e2fsprogs parted
   wpasupplicant iw rfkill bluez alsa-utils i2c-tools
@@ -37,7 +37,14 @@ PACKAGES=(
 if apt-cache show systemd-resolved >/dev/null 2>&1; then
   PACKAGES+=(systemd-resolved)
 fi
-apt-get install -y -q --no-install-recommends "${PACKAGES[@]}"
+# apt mirrors occasionally reference a package version that has already been
+# rotated out of the pool (404); refresh the index and retry once.
+if ! apt-get install -y -q --no-install-recommends -o Acquire::Retries=3 "${PACKAGES[@]}"; then
+  echo "[rootfs] apt install failed, refreshing indexes and retrying once"
+  sleep 20
+  apt-get update -q
+  apt-get install -y -q --no-install-recommends -o Acquire::Retries=3 "${PACKAGES[@]}"
+fi
 
 # WiFi / BT firmware.
 # - Resolute (26.04) ships split linux-firmware-* packages with .zst files
@@ -52,8 +59,8 @@ if apt-cache show linux-firmware-broadcom-wireless >/dev/null 2>&1; then
 else
   echo "[rootfs] extracting selected firmware from monolithic linux-firmware"
   cd /tmp
+  rm -rf /tmp/lfw /tmp/linux-firmware_*.deb
   apt-get download -q linux-firmware
-  rm -rf /tmp/lfw
   mkdir -p /tmp/lfw
   dpkg-deb -x /tmp/linux-firmware_*.deb /tmp/lfw
   mkdir -p /lib/firmware
