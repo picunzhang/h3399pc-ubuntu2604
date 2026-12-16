@@ -273,11 +273,28 @@ jobs:
 
       - name: Build Ubuntu ${{ matrix.version }} rootfs
         run: |
+          set -euo pipefail
           chmod +x scripts/build-rootfs.sh scripts/rootfs-setup.sh
           sudo env ROOTFS="$WORK/rootfs" BASE_TARBALL="$WORK/base.tar.gz" \
             MODULES_TAR="$WORK/modules.tar.zst" KERNEL_RELEASE="$KERNEL_RELEASE" \
             BCM_HCD="$WORK/BCM4356A2.hcd" PATH="$PATH" \
-            bash "$GITHUB_WORKSPACE/scripts/build-rootfs.sh"
+            bash "$GITHUB_WORKSPACE/scripts/build-rootfs.sh" 2>&1 | tee "$WORK/rootfs-build.log"
+
+      - name: Publish rootfs failure log
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -e
+          LOG="$WORK/rootfs-build.log"
+          [ -f "$LOG" ] || echo "no rootfs-build.log captured" > "$LOG"
+          cp "$LOG" "$WORK/debug-${{ matrix.tag }}.log"
+          TAG="debug-run${{ github.run_number }}-${{ matrix.tag }}"
+          gh release create "$TAG" \
+            --repo "${{ github.repository }}" \
+            --title "debug $TAG" \
+            --notes "CI failure log for Ubuntu ${{ matrix.version }}" \
+            "$WORK/debug-${{ matrix.tag }}.log" || true
 
       - name: Create rootfs.img and update.img
         run: |
