@@ -11,6 +11,7 @@ permissions:
 env:
   WORK: /mnt/ciwork
   ORIG_FW_URL: https://files.kos.org.cn/rockchip/H3399PC/RK3399_ubuntu_20230216.7z
+  ORIG_FW_SIZE: "838423893"
   KERNEL_TARBALL: https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-6.12.tar.xz
   ROCKSHA: 06049f3eb612de5d1a3866bffe4b1d8d7dabaef4fd38b07decd79380f5af5a36
   KERNEL_RELEASE: "6.12.0"
@@ -77,10 +78,22 @@ jobs:
       - name: Extract board files, logos and BT firmware from original firmware
         if: steps.cache.outputs.cache-hit != 'true'
         run: |
+          exec > >(tee "$WORK/kernel-extract.log") 2>&1
           set -e
           cd "$WORK"
-          curl -L --retry 10 --retry-all-errors --retry-delay 5 -C - -o orig_ubuntu.7z "$ORIG_FW_URL"
-          ls -l orig_ubuntu.7z
+          ok=0
+          for i in 1 2 3 4 5; do
+            rm -f orig_ubuntu.7z
+            curl -fL --retry 5 --retry-all-errors --retry-delay 5 -o orig_ubuntu.7z "$ORIG_FW_URL" || true
+            sz=$(stat -c %s orig_ubuntu.7z 2>/dev/null || echo 0)
+            echo "orig firmware download attempt $i: $sz / $ORIG_FW_SIZE bytes"
+            if [ "$sz" = "$ORIG_FW_SIZE" ]; then ok=1; break; fi
+            sleep 5
+          done
+          [ "$ok" = 1 ] || { echo "ERROR: orig firmware download failed/size mismatch"; exit 1; }
+          SEVENZ=$(command -v 7z || command -v 7zz || true)
+          [ -n "$SEVENZ" ] || { echo "ERROR: no 7z binary found"; exit 1; }
+          "$SEVENZ" t orig_ubuntu.7z >/dev/null
           7z x -y -oorig_ubuntu orig_ubuntu.7z >/dev/null
           ORIG_IMG=$(find orig_ubuntu -name '*.img' | head -1)
           echo "ORIG_IMG=$ORIG_IMG ($(stat -c %s "$ORIG_IMG") bytes)"
@@ -114,6 +127,7 @@ jobs:
       - name: Download and build Linux 6.12 for H3399PC
         if: steps.cache.outputs.cache-hit != 'true'
         run: |
+          exec > >(tee "$WORK/kernel-build.log") 2>&1
           set -e
           cd "$WORK"
           curl -L --retry 5 --retry-all-errors -o linux-6.12.tar.xz "$KERNEL_TARBALL"
@@ -134,7 +148,7 @@ jobs:
           echo 'dtb-$(CONFIG_ARCH_ROCKCHIP) += rk3399-h3399pc.dtb' >> arch/arm64/boot/dts/rockchip/Makefile
           make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- defconfig
           scripts/config --module RTW88 --module RTW88_8821CU --module RTL8XXXU \
-            --module RTL8723BS --module BT_HCIBTUSB
+            --module RTL8723BS --module HCIBTUSB
           make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- olddefconfig
           grep -E 'CONFIG_DRM_LONTIUM_LT8912B=m|CONFIG_SND_SOC_ES8316=m|CONFIG_DRM_DISPLAY_CONNECTOR=m|CONFIG_BRCMFMAC=m|CONFIG_RTW88_8821CU=m' .config
           make ARCH=arm64 CROSS_COMPILE=aarch64-linux-gnu- -j"$(nproc)" Image modules
@@ -146,6 +160,7 @@ jobs:
       - name: Install modules, pack boot.img and stage kernel cache
         if: steps.cache.outputs.cache-hit != 'true'
         run: |
+          exec > >(tee "$WORK/kernel-install.log") 2>&1
           set -e
           cd "$WORK"
           rm -rf modout
@@ -182,6 +197,25 @@ jobs:
         with:
           path: /mnt/ciwork/kcache
           key: h3399pc-kernel-v5-drv
+
+      - name: Publish kernel failure log
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -e
+          cd "$WORK"
+          mkdir -p kdebug
+          for f in kernel-extract.log kernel-build.log kernel-install.log; do
+            [ -f "$f" ] && cp "$f" "kdebug/$f" || true
+          done
+          [ -n "$(ls -A kdebug)" ] || echo "no kernel log captured" > kdebug/no-log.txt
+          TAG="debug-kernel-run${{ github.run_number }}"
+          gh release create "$TAG" \
+            --repo "${{ github.repository }}" \
+            --title "debug $TAG" \
+            --notes "CI kernel failure log" \
+            kdebug/* || true
 
       - name: Upload kernel outputs
         uses: actions/upload-artifact@v4
