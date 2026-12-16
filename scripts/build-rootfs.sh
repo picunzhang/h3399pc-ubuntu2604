@@ -17,13 +17,29 @@ rm -rf "$ROOTFS"
 mkdir -p "$ROOTFS"
 tar -xzpf "$BASE_TARBALL" -C "$ROOTFS"
 
-cp /usr/bin/qemu-aarch64-static "$ROOTFS/usr/bin/qemu-aarch64-static"
+# qemu-user: older images ship a static binary, Ubuntu 26.04 ships a dynamic
+# /usr/bin/qemu-aarch64 registered with binfmt_misc F flag (works in chroot)
+if [ -x /usr/bin/qemu-aarch64-static ]; then
+  cp /usr/bin/qemu-aarch64-static "$ROOTFS/usr/bin/qemu-aarch64-static"
+fi
 cp -L /etc/resolv.conf "$ROOTFS/etc/resolv.conf"
 
+# make sure binfmt_misc is mounted and qemu-aarch64 is registered
+if [ ! -e /proc/sys/fs/binfmt_misc/register ]; then
+  mount -t binfmt_misc binfmt_misc /proc/sys/fs/binfmt_misc || true
+fi
 if [ ! -e /proc/sys/fs/binfmt_misc/qemu-aarch64 ]; then
-  update-binfmts --enable qemu-aarch64 || true
+  update-binfmts --enable qemu-aarch64 2>/dev/null || true
+fi
+if [ ! -e /proc/sys/fs/binfmt_misc/qemu-aarch64 ]; then
+  systemctl restart systemd-binfmt.service 2>/dev/null || /usr/lib/systemd/systemd-binfmt 2>/dev/null || true
 fi
 ls -l /proc/sys/fs/binfmt_misc/ 2>/dev/null | head -20 || true
+
+if ! chroot "$ROOTFS" /bin/true; then
+  echo "ERROR: cannot execute arm64 binaries in chroot (qemu binfmt not active)" >&2
+  exit 1
+fi
 
 mount -t proc proc "$ROOTFS/proc"
 mount -t sysfs sysfs "$ROOTFS/sys"
